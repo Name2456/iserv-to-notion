@@ -1,11 +1,8 @@
 name: IServ to Notion Sync
 
 on:
-  schedule:
-    # Mo–Fr alle 30 Minuten, 7:00–20:30 Uhr MESZ (5–18 UTC)
-    - cron: '*/30 5-18 * * 1-5'
-    # Sa/So einmal morgens (9:13 Uhr MESZ)
-    - cron: '13 7 * * 0,6'
+  # Gestartet vom Cloudflare Worker "schul-sync" (siehe README, Abschnitt Zeitplan).
+  # Kein schedule: GitHubs Zeitplan kommt oft Stunden zu spät.
   workflow_dispatch:
 
 permissions:
