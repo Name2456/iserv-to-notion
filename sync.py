@@ -89,10 +89,17 @@ def notion_headers(json_body=True):
 
 
 def notion_request(method, path, **kwargs):
-    """Request mit Retry bei 429/5xx."""
+    """Request mit Retry bei 429/5xx und Verbindungsabbruechen."""
     url = NOTION_API_URL + path
     for attempt in range(4):
-        resp = requests.request(method, url, headers=notion_headers(), timeout=HTTP_TIMEOUT, **kwargs)
+        try:
+            resp = requests.request(method, url, headers=notion_headers(), timeout=HTTP_TIMEOUT, **kwargs)
+        except requests.RequestException as e:
+            if attempt == 3:
+                raise
+            log(f"    Notion nicht erreichbar ({type(e).__name__}) -> warte {5 * (attempt + 1)}s")
+            time.sleep(5 * (attempt + 1))
+            continue
         if resp.status_code == 429 or resp.status_code >= 500:
             wait = float(resp.headers.get("Retry-After", 2)) if resp.status_code == 429 else 2 * (attempt + 1)
             log(f"    Notion {resp.status_code} -> warte {wait:.1f}s")
@@ -166,7 +173,7 @@ def upload_file_to_notion(filename, content, content_type):
     """Datei per File Upload API hochladen. Gibt file_upload_id oder None zurueck."""
     try:
         if len(content) > MAX_FILE_SIZE:
-            log(f"    Skipping large file: {filename} ({len(content)} bytes)")
+            log(f"    Datei zu gross, uebersprungen ({len(content)} bytes)")
             return None
         create_resp = notion_request("POST", "/file_uploads", json={"mode": "single_part", "filename": filename[:900], "content_type": content_type})
         if create_resp.status_code != 200:
@@ -192,9 +199,9 @@ def upload_file_to_notion(filename, content, content_type):
                 if status == "uploaded":
                     return file_upload_id
                 if status == "failed":
-                    log(f"    File upload failed for {filename}")
+                    log("    Datei-Upload fehlgeschlagen")
                     return None
-        log(f"    File upload timed out for {filename}")
+        log("    Datei-Upload: Zeitueberschreitung")
         return None
     except Exception as e:
         log(f"    File upload error: {e}")
@@ -275,7 +282,7 @@ def extract_attachments(msg):
         if not payload:
             continue
         if len(payload) > MAX_FILE_SIZE:
-            log(f"    Skipping large attachment: {filename} ({len(payload)} bytes)")
+            log(f"    Anhang zu gross, uebersprungen ({len(payload)} bytes)")
             continue
         attachments.append({
             "filename": filename,
@@ -317,9 +324,9 @@ def imap_connect():
     try:
         imap.login(ISERV_USERNAME, ISERV_PASSWORD)
     except Exception as e:
-        log(f"  Login failed with username '{ISERV_USERNAME}': {e}")
+        log(f"  Login fehlgeschlagen: {e}")
         email_user = ISERV_USERNAME + ("@" + host if "@" not in ISERV_USERNAME else "")
-        log(f"  Trying username '{email_user}'...")
+        log("  Versuche Login mit E-Mail-Adresse...")
         imap.login(email_user, ISERV_PASSWORD)
     log("  IMAP login OK")
     return imap
@@ -403,7 +410,6 @@ def create_email_page(em, data_source_id):
         fid = upload_file_to_notion(att["filename"], att["content"], att["content_type"])
         if fid:
             file_uploads.append({"type": "file_upload", "file_upload": {"id": fid}, "name": att["filename"][:100]})
-            log(f"    Uploaded: {att['filename']}")
     if file_uploads:
         properties["Anhang"] = {"files": file_uploads}
     children = []
@@ -418,7 +424,7 @@ def create_email_page(em, data_source_id):
         payload["children"] = children
     resp = notion_request("POST", "/pages", json=payload)
     if resp.status_code == 200:
-        log(f"  + {em['subject'][:60]}" + (f"  [{len(file_uploads)} Anhang/Anhaenge]" if file_uploads else ""))
+        log("  + neue Mail" + (f" [{len(file_uploads)} Anhang/Anhaenge]" if file_uploads else ""))
         return True
     log(f"  Failed ({resp.status_code}): {resp.text[:200]}")
     return False
@@ -514,7 +520,17 @@ class Matrix:
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
         for attempt in range(5):
-            resp = requests.request(method, self.base + path, headers=headers, timeout=HTTP_TIMEOUT, **kwargs)
+            try:
+                resp = requests.request(method, self.base + path, headers=headers, timeout=HTTP_TIMEOUT, **kwargs)
+            except requests.RequestException as e:
+                if attempt == 4:
+                    raise
+                log(f"    Messenger nicht erreichbar ({type(e).__name__}) -> warte {5 * (attempt + 1)}s")
+                time.sleep(5 * (attempt + 1))
+                continue
+            if resp.status_code >= 500 and attempt < 4:
+                time.sleep(5 * (attempt + 1))
+                continue
             if resp.status_code == 429:
                 try:
                     wait = resp.json().get("retry_after_ms", 2000) / 1000.0
@@ -545,10 +561,10 @@ class Matrix:
                 data = resp.json()
                 self.token = data["access_token"]
                 self.user_id = data.get("user_id")
-                log(f"  Matrix login OK als {self.user_id}")
+                log("  Matrix login OK")
                 return True
             last = f"{resp.status_code} {resp.text[:200]}"
-            log(f"  Matrix login als '{user}' fehlgeschlagen: {last}")
+            log(f"  Matrix login (Variante {candidates.index(user) + 1}) fehlgeschlagen: {resp.status_code}")
         raise Exception("Matrix login failed: " + str(last))
 
     def logout(self):
@@ -663,7 +679,7 @@ def collect_messenger_files(mx, cutoff_ms):
             })
             count += 1
         if count:
-            log(f"    {name[:40]}: {count} Datei(en)")
+            log(f"    Chat {rooms.index(room_id) + 1}: {count} Datei(en)")
     return files
 
 
@@ -685,7 +701,7 @@ def create_messenger_page(mx, f, data_source_id):
         properties["Datei"] = {"files": [{"type": "file_upload", "file_upload": {"id": fid}, "name": f["filename"][:100]}]}
     resp = notion_request("POST", "/pages", json={"parent": {"data_source_id": data_source_id}, "properties": properties})
     if resp.status_code == 200:
-        log(f"  + {f['filename'][:50]}  ({f['chat'][:30]})" + ("" if fid else "  [Upload fehlgeschlagen]"))
+        log("  + neue Datei" + ("" if fid else " [Upload fehlgeschlagen]"))
         return True
     log(f"  Failed ({resp.status_code}): {resp.text[:200]}")
     return False
@@ -728,7 +744,7 @@ def sync_messenger():
                 else:
                     errors += 1
             except Exception as e:
-                log(f"  Error for {f['filename']}: {e}")
+                log(f"  Fehler bei einer Datei: {e}")
                 errors += 1
             time.sleep(RATE_LIMIT_SEC)
     finally:
